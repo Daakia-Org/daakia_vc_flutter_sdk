@@ -547,11 +547,18 @@ class Utils {
     return encodedMessage.length <= Constant.maxMessageSize;
   }
 
+  /// The whiteboard page checks this device's permission with the meeting
+  /// pass, read from `meeting_pass` and then stripped from the page's URL.
+  /// The URL carries credentials: never log or share it.
   static String generateWhiteboardUrl({
     required String meetingId,
     required String livekitToken,
+    String? meetingPass,
   }) {
-    return '${Constant.whiteboardDomain}whiteboard/$meetingId?token=$livekitToken';
+    final url =
+        '${Constant.whiteboardDomain}whiteboard/$meetingId?token=$livekitToken';
+    if (meetingPass == null || meetingPass.isEmpty) return url;
+    return '$url&meeting_pass=${Uri.encodeQueryComponent(meetingPass)}';
   }
 
   static void hideKeyboard(BuildContext context) {
