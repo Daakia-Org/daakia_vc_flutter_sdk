@@ -19,6 +19,7 @@ import 'package:loading_btn/loading_btn.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../api/injection.dart';
+import '../../api/meeting_pass.dart';
 import '../../model/daakia_meeting_configuration.dart';
 import '../../model/meeting_status_model.dart';
 import '../../presentation/bottom_sheets/duplicate_identity_bottomsheet.dart';
@@ -156,7 +157,8 @@ class _PreJoinState extends State<PreJoinScreen> with WidgetsBindingObserver {
   @override
   void initState() {
     WidgetsBinding.instance.addObserver(this);
-    clearLiveKitTokenUnlessFor(widget.meetingId);
+    bindMeeting(widget.meetingId);
+    MeetingAuth.setRefresher(widget.configuration?.vcConfig?.refreshHostToken);
     _subscription =
         Hardware.instance.onDeviceChange.stream.listen(_loadDevices);
     unawaited(_initializeMediaState());
@@ -773,6 +775,7 @@ class _PreJoinState extends State<PreJoinScreen> with WidgetsBindingObserver {
         }
 
         var it = response!.data!;
+        MeetingPass.save(widget.meetingId, it.meetingPass);
         alertMessage = response.message ?? "";
 
         if (!widget.isHost) {
@@ -1299,7 +1302,6 @@ class _PreJoinState extends State<PreJoinScreen> with WidgetsBindingObserver {
         // invited participant as joined just by typing their address.
         participantEmail: _joinAsGuest ? null : _participantEmail,
         secretKey: widget.secretKey);
-    setLiveKitToken(widget.meetingId, livekitToken);
 
     if (!mounted) {
       // Nobody is going to take ownership of this room, so don't leak it.

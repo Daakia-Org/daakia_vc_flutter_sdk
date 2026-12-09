@@ -12,6 +12,9 @@ class RtcData {
   String? requestId;
   String? currentSessionUid;
 
+  /// This device's credential in the meeting; see `MeetingPass`.
+  String? meetingPass;
+
   /// Set when the join was refused because the meeting needs a verified
   /// email and none (or an invalid/expired one) was sent.
   bool? emailVerificationRequired;
@@ -40,6 +43,7 @@ class RtcData {
     isRejected = JsonParser.toBool(json['is_rejected']);
     requestId = json['request_id'];
     currentSessionUid = json['current_session_uid'];
+    meetingPass = json['meeting_pass'];
     emailVerificationRequired =
         JsonParser.toBool(json['email_verification_required']);
   }

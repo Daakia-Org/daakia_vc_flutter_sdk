@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:animated_emoji/emoji_data.dart';
 import 'package:animated_emoji/emojis.g.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:daakia_vc_flutter_sdk/api/meeting_pass.dart';
 import 'package:daakia_vc_flutter_sdk/events/meeting_end_events.dart';
 import 'package:daakia_vc_flutter_sdk/events/rtc_events.dart';
 import 'package:daakia_vc_flutter_sdk/presentation/dialog/host_leave_dialog.dart';
@@ -532,6 +533,10 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
               _leaveForLobby(movedToLobby);
               break;
             }
+            // Removed: a rejoin is as a participant only, so the saved "was
+            // co-host" attendance must not skip the lobby request. The meeting
+            // pass stays; the backend no longer grants co-host to it.
+            unawaited(StorageHelper().clearMeetingAttendance());
             showSnackBar(message: "Host has removed you from the meeting!");
             Timer(const Duration(seconds: 3), () {
               if (mounted) {
@@ -944,8 +949,9 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         break;
 
       case MeetingActions.makeCoHost:
+        // The role travels with this device's meeting pass: the backend
+        // reads it live, so no token is taken from the host's message.
         viewModel?.setCoHost(true);
-        viewModel?.meetingDetails.authorizationToken = remoteData.token ?? "";
         var metadata = viewModel?.room.localParticipant?.metadata;
         final storageHelper = StorageHelper();
         storageHelper
@@ -961,7 +967,6 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
             .setAttendanceId(Utils.getMetadataAttendanceId(metadata));
         storageHelper.setAttendanceRole(AttendanceRole.cohost);
         storageHelper.setAttendanceOwner(viewModel?.sdkConfiguration?.userEmail);
-        storageHelper.setHostToken(remoteData.token ?? "");
         viewModel?.getAttendanceListForParticipant();
         viewModel?.fetchInvitedParticipants(silent: true);
         showSnackBar(message: "${remoteData.identity?.name} made you a Co-Host");
@@ -2237,7 +2242,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         if (!_isWhiteBoardEnabled) return;
         loadWhiteboardUrl(Utils.generateWhiteboardUrl(
             meetingId: widget.meetingDetails.meetingUid,
-            livekitToken: widget.meetingDetails.livekitToken));
+            livekitToken: widget.meetingDetails.livekitToken,
+            meetingPass: MeetingPass.passFor(widget.meetingDetails.meetingUid)));
       } else if (event is SortParticipants) {
         _sortParticipants();
       }
@@ -3232,14 +3238,15 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     }
   }
 
-  /// Drops the attendance saved for rejoining once the meeting is over or
-  /// another device has taken it over. A plain Leave, a dropped connection or
+  /// Drops the attendance and meeting pass saved for rejoining once the
+  /// meeting is over or another device has taken it over. A plain Leave, a dropped connection or
   /// a killed app keep it, so those can rejoin on the same attendance and
   /// role. The session check alone isn't enough: right after a meeting ends,
   /// its details still name the ended session, so a fresh join would match it
   /// and come back as co-host, skipping the password and email checks.
   void _forgetSavedAttendance() {
     unawaited(StorageHelper().clearMeetingAttendance());
+    MeetingPass.clear(widget.meetingDetails.meetingUid);
   }
 
   void clearMemory(RtcViewmodel? viewModel) {

@@ -9,6 +9,7 @@ import '../service/api_parse_error_reporter.dart';
 import '../service/daakia_vc_logger.dart';
 import '../utils/utils.dart';
 import 'api_client.dart';
+import 'meeting_pass.dart';
 
 RestClient? _apiClientInstance;
 
@@ -18,32 +19,15 @@ RestClient? _apiClientInstance;
 RestClient get apiClient => _apiClientInstance ??=
     RestClient(setDio(), errorLogger: const ApiParseErrorLogger());
 
-String? _liveKitToken;
-String? _liveKitTokenMeetingUid;
+/// Binds requests to [meetingUid]: from now on they carry its meeting pass,
+/// once a join has returned one. Another meeting's pass is never sent.
+void bindMeeting(String meetingUid) => MeetingPass.bind(meetingUid);
 
-/// Remembers the LiveKit access token of the room this device joined, so every
-/// call to our API carries it as `x-livekit-token`. The backend verifies the
-/// JWT, which makes it proof of who is calling: it keeps this device's own
-/// attendance on a rejoin and authorises host / co-host actions for guests who
-/// have no login. `x-self-identity` can't do that, since everyone in the room
-/// can see everyone's identity.
-///
-/// Kept after the meeting closes on purpose: a rejoin's `/join` needs it.
-void setLiveKitToken(String meetingUid, String token) {
-  _liveKitTokenMeetingUid = meetingUid;
-  _liveKitToken = token.isEmpty ? null : token;
-}
-
-/// Drops the remembered token unless it belongs to [meetingUid]; another
-/// meeting's token is never valid proof.
-void clearLiveKitTokenUnlessFor(String meetingUid) {
-  if (_liveKitTokenMeetingUid == meetingUid) return;
-  _liveKitTokenMeetingUid = null;
-  _liveKitToken = null;
-}
-
-/// Only our own API gets the token: it grants this device's room access.
+/// Only our own API gets the meeting pass: it is this device's credential in
+/// the meeting.
 bool _isOwnApi(Uri uri) => uri.host == Uri.tryParse(Constant.baseUrl)?.host;
+
+const _retriedKey = 'daakia.authRetried';
 
 Dio setDio() {
   final dio = Dio();
@@ -52,9 +36,15 @@ Dio setDio() {
   dio.interceptors.add(
     InterceptorsWrapper(
       onRequest: (options, handler) {
-        final token = _liveKitToken;
-        if (token != null && _isOwnApi(options.uri)) {
-          options.headers['x-livekit-token'] = token;
+        if (_isOwnApi(options.uri)) {
+          final pass = MeetingPass.current;
+          if (pass != null) options.headers[MeetingPass.header] = pass;
+          // Screens keep the login token they were handed at join; send the
+          // one that replaced it after a refresh.
+          final auth = options.headers['Authorization'];
+          if (auth is String && auth.isNotEmpty) {
+            options.headers['Authorization'] = MeetingAuth.resolve(auth);
+          }
         }
         handler.next(options);
       },
@@ -69,7 +59,16 @@ Dio setDio() {
         );
         handler.next(response);
       },
-      onError: (DioException e, handler) {
+      onError: (DioException e, handler) async {
+        if (_isRecoverable(e)) {
+          // The retry runs through these interceptors itself, so its own
+          // failure is already logged.
+          try {
+            return handler.resolve(await _retry(dio, e));
+          } on DioException catch (retryError) {
+            return handler.next(retryError);
+          }
+        }
         // Every failure is logged to Datadog. Only `badResponse` — the backend
         // actually answered with a non-2xx — reaches Sentry; timeouts, cancels
         // and connection drops are the user's network, not a defect, and would
@@ -95,6 +94,67 @@ Dio setDio() {
   );
 
   return dio;
+}
+
+/// The backend's error code of a refused request: `data.code`.
+String? errorCode(DioException e) {
+  final body = e.response?.data;
+  if (body is! Map) return null;
+  final data = body['data'];
+  if (data is Map && data['code'] is String) return data['code'] as String;
+  return null;
+}
+
+/// Whether [e] is a refusal a single retry can fix:
+///
+/// - `AUTH_TOKEN_EXPIRED`: the login token expired. Retried with a refreshed
+///   token, or without a login when it can't be refreshed; the meeting pass
+///   keeps this device's role either way.
+/// - `MEETING_PASS_INVALID` / `REVOKED` / `EXPIRED` on a join: the stored pass
+///   is no good, so the join is retried without it and the backend decides the
+///   role afresh. On other calls the pass is forgotten and the error stands.
+bool _isRecoverable(DioException e) {
+  final request = e.requestOptions;
+  if (e.response?.statusCode != 401 ||
+      !_isOwnApi(request.uri) ||
+      request.extra[_retriedKey] == true) {
+    return false;
+  }
+  final code = errorCode(e);
+  if (_isPassRefusal(code)) {
+    final uid = MeetingPass.meetingUid;
+    if (uid != null) MeetingPass.clear(uid);
+    return request.path.endsWith('rtc/meeting/join');
+  }
+  return code == MeetingPass.authTokenExpiredCode;
+}
+
+bool _isPassRefusal(String? code) =>
+    code == MeetingPass.invalidCode ||
+    code == MeetingPass.revokedCode ||
+    code == MeetingPass.expiredCode;
+
+Future<Response<dynamic>> _retry(Dio dio, DioException e) async {
+  final request = e.requestOptions;
+  if (_isPassRefusal(errorCode(e))) {
+    request.headers.remove(MeetingPass.header);
+  } else {
+    final sent = request.headers['Authorization'];
+    final fresh = sent is String && sent.isNotEmpty
+        ? await MeetingAuth.refresh(sent)
+        : null;
+    if (fresh != null) {
+      request.headers['Authorization'] = fresh;
+    } else {
+      request.headers.remove('Authorization');
+    }
+  }
+  request.extra[_retriedKey] = true;
+  // A FormData body is consumed by the first send.
+  if (request.data is FormData) {
+    request.data = (request.data as FormData).clone();
+  }
+  return dio.fetch<dynamic>(request);
 }
 
 /// Datadog can't serialize a [FormData] (attachment uploads) and drops the
@@ -147,6 +207,8 @@ Future<void> networkRequestHandlerWithMessage<T>({
       onFailureResponse?.call(response);
       onError?.call(response.message ?? "Unknown error occurred.");
     }
+  } on DioException catch (dioError) {
+    onError?.call(_getDioErrorMessage(dioError));
   } catch (e) {
     onError?.call("Unexpected error: ${e.toString()}");
   }
@@ -171,6 +233,32 @@ Future<void> networkListRequestHandler<T>({
   }
 }
 
+/// What to tell the user when the backend refused the request, from its error
+/// code or else its own message; null if the body says nothing usable.
+String? _refusalMessage(DioException e) {
+  switch (errorCode(e)) {
+    case 'NOT_HOST':
+      return "Only the host can do this.";
+    case 'NOT_HOST_OR_COHOST':
+      return "Only the host or a co-host can do this.";
+    case 'CANNOT_TARGET_HOST':
+      return "This can't be done to the host.";
+    case MeetingPass.expiredCode:
+      return "This meeting is over.";
+    case MeetingPass.revokedCode:
+      return "Your invite to this meeting was withdrawn.";
+    case MeetingPass.requiredCode:
+    case MeetingPass.invalidCode:
+      return "Your meeting session is no longer valid. Please rejoin the meeting.";
+  }
+  final body = e.response?.data;
+  if (body is Map && body['message'] is String) {
+    final message = (body['message'] as String).trim();
+    if (message.isNotEmpty) return message;
+  }
+  return null;
+}
+
 /// Parses Dio errors into readable messages.
 ///
 /// These are shown to participants verbatim, so they name the likely cause
@@ -192,7 +280,8 @@ String _getDioErrorMessage(DioException dioError) {
     case DioExceptionType.badCertificate:
       return "Secure connection failed. If you're on a public or office network, it may be blocking the connection.";
     case DioExceptionType.badResponse:
-      return "Server error: ${dioError.response?.statusCode} - ${dioError.response?.statusMessage}";
+      return _refusalMessage(dioError) ??
+          "Server error: ${dioError.response?.statusCode} - ${dioError.response?.statusMessage}";
     case DioExceptionType.cancel:
       return "Request was cancelled.";
     case DioExceptionType.unknown:

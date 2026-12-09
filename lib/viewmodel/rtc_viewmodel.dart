@@ -661,7 +661,6 @@ class RtcViewmodel extends ChangeNotifier {
                 action: !isCoHost
                     ? MeetingActions.removeCoHost
                     : MeetingActions.makeCoHost,
-                token: !isCoHost ? "" : meetingDetails.authorizationToken,
                 user: {"name": room.localParticipant?.name}),
             identity);
         onDone?.call();
@@ -2351,11 +2350,10 @@ class RtcViewmodel extends ChangeNotifier {
         });
   }
 
-  /// Starting a recording needs the host's token, so a participant whose
+  /// Only a host or co-host may start a recording, so a participant whose
   /// consent completed the list asks the hosts and co-hosts to start it.
   void startRecordingAfterConsent() {
-    if ((isHost() || isCoHost()) &&
-        meetingDetails.authorizationToken.isNotEmpty) {
+    if (isHost() || isCoHost()) {
       startRecording();
       return;
     }
@@ -2371,7 +2369,7 @@ class RtcViewmodel extends ChangeNotifier {
 
   void handleStartRecordingRequest() {
     if (!isHost() && !isCoHost()) return;
-    if (meetingDetails.authorizationToken.isEmpty || isRecording) return;
+    if (isRecording) return;
     startRecording();
   }
 
