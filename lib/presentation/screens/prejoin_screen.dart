@@ -5,6 +5,9 @@ import 'package:daakia_vc_flutter_sdk/model/features.dart';
 import 'package:daakia_vc_flutter_sdk/model/meeting_details.dart';
 import 'package:daakia_vc_flutter_sdk/model/meeting_details_model.dart';
 import 'package:daakia_vc_flutter_sdk/model/moved_to_lobby.dart';
+import 'package:daakia_vc_flutter_sdk/model/rejoin_meeting.dart';
+import 'package:daakia_vc_flutter_sdk/presentation/dialog/auto_leave_sheets.dart';
+import 'package:daakia_vc_flutter_sdk/rtc/auto_leave.dart';
 import 'package:daakia_vc_flutter_sdk/model/rtc_data.dart';
 import 'package:daakia_vc_flutter_sdk/enum/attendance_role_enum.dart';
 import 'package:daakia_vc_flutter_sdk/rtc/meeting_manager.dart';
@@ -163,6 +166,7 @@ class _PreJoinState extends State<PreJoinScreen> with WidgetsBindingObserver {
         Hardware.instance.onDeviceChange.stream.listen(_loadDevices);
     unawaited(_initializeMediaState());
     setUserName();
+    unawaited(_loadAutoLeaveSettings());
     if (widget.basicMeetingDetails?.emailVerificationRequired == 1) {
       _emailVerification = EmailVerificationController(
         meetingUid: widget.meetingId,
@@ -1280,7 +1284,8 @@ class _PreJoinState extends State<PreJoinScreen> with WidgetsBindingObserver {
       error is MediaConnectException || error is NegotiationError;
 
   /// Runs the meeting. Returns how to wait in the lobby when a host moved this
-  /// participant there; otherwise null, and this screen has closed too.
+  /// participant there; otherwise null, and this screen has closed too unless
+  /// the person asked to rejoin.
   Future<MovedToLobby?> _enterMeeting(
     Room room,
     EventsListener<RoomEvent> listener, {
@@ -1326,6 +1331,11 @@ class _PreJoinState extends State<PreJoinScreen> with WidgetsBindingObserver {
     );
     if (mounted) setState(() => _meetingCoversPreview = false);
     if (result is MovedToLobby && mounted) return result;
+    // Back on this screen, ready to join again; the last join's reply is old.
+    if (result is RejoinMeeting) {
+      if (mounted) setState(() => alertMessage = _defaultAlertMessage);
+      return null;
+    }
     if (mounted && navigator.canPop()) {
       navigator.pop();
     }
@@ -1522,6 +1532,67 @@ class _PreJoinState extends State<PreJoinScreen> with WidgetsBindingObserver {
     );
   }
 
+  //===============================[Leave empty calls]===============================
+
+  /// The person's "Leave empty calls" settings as this meeting's company
+  /// applies them. Null hides the switch: the server doesn't have the feature
+  /// yet, or couldn't be reached.
+  AutoLeaveSettings? _autoLeaveSettings;
+
+  String? get _loginToken {
+    final token = widget.configuration?.vcConfig?.hostToken;
+    return token == null || token.isEmpty ? null : token;
+  }
+
+  Future<AutoLeaveSettings?> _loadAutoLeaveSettings() async {
+    final answer = await AutoLeaveApi.getSetting(
+        meetingUid: widget.meetingId, authorization: _loginToken);
+    if (!answer.ok) return _autoLeaveSettings;
+    var settings = AutoLeaveSettings.fromJson(answer.data, enabled: true);
+    if (settings.userEnabled == null) {
+      settings =
+          settings.copyWith(userEnabled: await AutoLeaveDevicePref.read());
+    }
+    if (mounted) setState(() => _autoLeaveSettings = settings);
+    return settings;
+  }
+
+  Future<String?> _saveAutoLeaveSetting(bool enabled) async {
+    final token = _loginToken;
+    // No account: the choice stays on this device and goes with register.
+    if (token == null || _autoLeaveSettings?.isDeviceScope == true) {
+      await AutoLeaveDevicePref.write(enabled);
+      if (token == null) return null;
+    }
+    final answer = await AutoLeaveApi.putSetting(
+      enabled: enabled,
+      source: AutoLeaveApi.sourcePrejoin,
+      authorization: token,
+    );
+    if (answer.ok || answer.code == 'no_account') return null;
+    if (answer.isNetworkError) return 'Could not save. Check your connection.';
+    return answer.message ?? 'Could not save the setting.';
+  }
+
+  void _showAutoLeaveSettings() {
+    Utils.showAdaptiveSheet<void>(
+      context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      scrollable: true,
+      builder: (_) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 20, 16, 24),
+        child: AutoLeaveSettingTile(
+          load: _loadAutoLeaveSettings,
+          save: _saveAutoLeaveSetting,
+          textColor: Colors.black87,
+        ),
+      ),
+    );
+  }
+
   PreferredSizeWidget _buildAppBar() {
     final details = widget.basicMeetingDetails;
     final title = details?.eventName?.trim();
@@ -1534,6 +1605,14 @@ class _PreJoinState extends State<PreJoinScreen> with WidgetsBindingObserver {
       scrolledUnderElevation: 0,
       titleSpacing: 0,
       shape: const Border(bottom: BorderSide(color: Colors.black12)),
+      actions: [
+        if (_autoLeaveSettings != null)
+          IconButton(
+            tooltip: 'Meeting settings',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: _showAutoLeaveSettings,
+          ),
+      ],
       title: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,

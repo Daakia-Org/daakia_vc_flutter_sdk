@@ -239,6 +239,17 @@ class DaakiaVcFlutterSdkPlugin : FlutterPlugin, MethodChannel.MethodCallHandler 
                 DaakiaMeetingService.update(context, isMuted, showMuteButton)
                 result.success(null)
             }
+            "showAutoLeaveAlert" -> {
+                val title = call.argument<String>("title") ?: "Are you still in the meeting?"
+                val body = call.argument<String>("body") ?: ""
+                val deadlineMs = call.argument<Number>("deadlineMs")?.toLong() ?: System.currentTimeMillis()
+                DaakiaMeetingService.showAutoLeaveAlert(context, title, body, deadlineMs)
+                result.success(null)
+            }
+            "cancelAutoLeaveAlert" -> {
+                DaakiaMeetingService.cancelAutoLeaveAlert(context)
+                result.success(null)
+            }
             "getAudioRoute" -> result.success(audioRouteSnapshot())
             "getDeviceId" -> {
                 // ANDROID_ID: unique per device + app signing key + user, and it

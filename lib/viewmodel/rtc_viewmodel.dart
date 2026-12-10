@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:collection/collection.dart';
 import 'package:daakia_vc_flutter_sdk/model/daakia_meeting_configuration.dart';
 import 'package:daakia_vc_flutter_sdk/api/injection.dart';
+import 'package:daakia_vc_flutter_sdk/rtc/auto_leave.dart';
 import 'package:daakia_vc_flutter_sdk/events/rtc_events.dart';
 import 'package:daakia_vc_flutter_sdk/model/consent_participant.dart';
 import 'package:daakia_vc_flutter_sdk/model/edit_message.dart';
@@ -1754,6 +1755,14 @@ class RtcViewmodel extends ChangeNotifier {
   }
 
   //===============================[Inactive meeting prompt]===============================
+
+  /// Leave empty calls, set by the meeting screen once it is up. Null until
+  /// then; see [AutoLeaveController.isRegistered] for whether the server runs
+  /// it here.
+  AutoLeaveController? autoLeave;
+
+  /// Whether the meeting's settings show the "Leave empty calls" switch.
+  bool get showsAutoLeaveSetting => autoLeave?.isRegistered == true;
 
   /// Whether the "Still there?" prompt is on for this meeting
   /// (`meeting_config.inactive_prompt_enabled`, decided by the backend).
