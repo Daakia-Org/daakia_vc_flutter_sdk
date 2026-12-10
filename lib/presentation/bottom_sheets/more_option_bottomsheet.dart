@@ -12,9 +12,11 @@ import 'package:provider/provider.dart';
 import '../../model/action_model.dart';
 import '../../service/daakia_meeting_service.dart';
 import '../../resources/colors/color.dart';
+import '../../rtc/auto_leave.dart';
 import '../../utils/meeting_actions.dart';
 import '../../utils/utils.dart';
 import '../../viewmodel/rtc_viewmodel.dart';
+import '../dialog/auto_leave_sheets.dart';
 import '../dialog/emoji_dialog.dart';
 import 'layout_bottomsheet.dart';
 import '../dialog/notification_permission_dialog.dart';
@@ -205,6 +207,33 @@ class _MoreOptionState extends State<MoreOptionBottomSheet> {
                     Navigator.pop(context);
                     showPermissionBottomSheet(viewModel);
                   }),
+              // Leave empty calls
+              buildOption(context,
+                  icon: Icons.timer_outlined,
+                  text: 'Leave empty calls',
+                  isVisible: viewModel.showsAutoLeaveSetting, onTap: () {
+                final navigator = Navigator.of(context);
+                navigator.pop();
+                final controller = viewModel.autoLeave;
+                if (controller == null) return;
+                Utils.showAdaptiveSheet<void>(
+                  navigator.context,
+                  backgroundColor: emptyVideoColor,
+                  shape: const RoundedRectangleBorder(
+                    borderRadius:
+                        BorderRadius.vertical(top: Radius.circular(16)),
+                  ),
+                  scrollable: true,
+                  builder: (_) => Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 20, 16, 24),
+                    child: AutoLeaveSettingTile(
+                      load: controller.loadSettings,
+                      save: (enabled) => controller.setEnabled(enabled,
+                          source: AutoLeaveApi.sourceInMeeting),
+                    ),
+                  ),
+                );
+              }),
               // Live Stream
               buildOption(
                 context,

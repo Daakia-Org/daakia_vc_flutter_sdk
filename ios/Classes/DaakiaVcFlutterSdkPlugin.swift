@@ -1,6 +1,7 @@
 import Flutter
 import UIKit
 import AVFoundation
+import UserNotifications
 
 public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
     private var channel: FlutterMethodChannel?
@@ -32,6 +33,18 @@ public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
             // because its internal ref-counting will handle it on disconnect.
             unregisterInterruptionObserver()
             result(nil)
+        case "showAutoLeaveAlert":
+            let args = call.arguments as? [String: Any]
+            showAutoLeaveAlert(
+                title: args?["title"] as? String ?? "Are you still in the meeting?",
+                body: args?["body"] as? String ?? ""
+            )
+            result(nil)
+        case "cancelAutoLeaveAlert":
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: [DaakiaVcFlutterSdkPlugin.autoLeaveAlertId])
+            center.removeDeliveredNotifications(withIdentifiers: [DaakiaVcFlutterSdkPlugin.autoLeaveAlertId])
+            result(nil)
         case "getAudioRoute":
             result(DaakiaVcFlutterSdkPlugin.audioRouteSnapshot())
         case "updateMuteState":
@@ -52,6 +65,31 @@ public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
             }
         default:
             result(FlutterMethodNotImplemented)
+        }
+    }
+
+    private static let autoLeaveAlertId = "io.daakia.auto_leave_alert"
+
+    // "Are you still in the meeting?" while the app is in the background.
+    // No Stay / Leave actions: those would need this SDK to take over the host
+    // app's notification delegate. Tapping it opens the meeting, where the
+    // prompt shows the time really left. Shown only if the host app already
+    // has notification permission; never asks for it mid-meeting.
+    private func showAutoLeaveAlert(title: String, body: String) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .authorized
+                || settings.authorizationStatus == .provisional else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            let request = UNNotificationRequest(
+                identifier: DaakiaVcFlutterSdkPlugin.autoLeaveAlertId,
+                content: content,
+                trigger: nil
+            )
+            center.add(request, withCompletionHandler: nil)
         }
     }
 

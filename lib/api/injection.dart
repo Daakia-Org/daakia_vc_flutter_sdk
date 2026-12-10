@@ -17,7 +17,13 @@ RestClient? _apiClientInstance;
 /// the backend silently changing a field's type on us. See
 /// [ApiParseErrorLogger]; successful calls never reach it.
 RestClient get apiClient => _apiClientInstance ??=
-    RestClient(setDio(), errorLogger: const ApiParseErrorLogger());
+    RestClient(apiDio, errorLogger: const ApiParseErrorLogger());
+
+Dio? _dioInstance;
+
+/// The [Dio] behind [apiClient], with the same meeting pass, login refresh and
+/// logging, for the few calls that need the raw answer (status code, timing).
+Dio get apiDio => _dioInstance ??= setDio();
 
 /// Binds requests to [meetingUid]: from now on they carry its meeting pass,
 /// once a join has returned one. Another meeting's pass is never sent.

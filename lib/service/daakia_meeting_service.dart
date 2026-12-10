@@ -25,6 +25,10 @@ class DaakiaMeetingService {
   static VoidCallback? onMuteToggle;
   static VoidCallback? onEndCall;
 
+  /// Stay or Leave pressed on the "Are you still in the meeting?"
+  /// notification: `stay` or `leave`.
+  static ValueChanged<String>? onAutoLeaveAction;
+
   // Fired on iOS when a phone call (or other audio interruption) begins or ends.
   // RoomPage uses these to disable/re-enable the mic button and restart the track.
   static VoidCallback? onAudioInterruptionBegan;
@@ -59,6 +63,10 @@ class DaakiaMeetingService {
         break;
       case 'onEndCall':
         onEndCall?.call();
+        break;
+      case 'onAutoLeaveAction':
+        final action = call.arguments;
+        if (action is String) onAutoLeaveAction?.call(action);
         break;
       case 'audioInterruptionBegan':
         onAudioInterruptionBegan?.call();
@@ -112,6 +120,39 @@ class DaakiaMeetingService {
       });
     } catch (e) {
       debugPrint('DaakiaMeetingService start error: $e');
+    }
+  }
+
+  /// Shows "Are you still in the meeting?" while the app is in the
+  /// background, with a soft sound and a countdown to [deadline].
+  ///
+  /// **Android**: Stay and Leave actions answer from the notification.
+  /// **iOS**: tapping it opens the meeting, where the prompt shows the time
+  /// really left; iOS can't route actions to an SDK without taking over the
+  /// host app's notification delegate.
+  static Future<void> showAutoLeaveAlert({
+    required String title,
+    required String body,
+    required DateTime deadline,
+  }) async {
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    try {
+      await _channel.invokeMethod('showAutoLeaveAlert', {
+        'title': title,
+        'body': body,
+        'deadlineMs': deadline.millisecondsSinceEpoch,
+      });
+    } catch (e) {
+      debugPrint('DaakiaMeetingService showAutoLeaveAlert error: $e');
+    }
+  }
+
+  static Future<void> cancelAutoLeaveAlert() async {
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    try {
+      await _channel.invokeMethod('cancelAutoLeaveAlert');
+    } catch (e) {
+      debugPrint('DaakiaMeetingService cancelAutoLeaveAlert error: $e');
     }
   }
 

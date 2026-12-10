@@ -25,6 +25,11 @@ class DaakiaMeetingService : Service() {
         const val ACTION_UPDATE = "io.daakia.MEETING_UPDATE"
         const val ACTION_TOGGLE_MUTE = "io.daakia.TOGGLE_MUTE"
         const val ACTION_END_CALL = "io.daakia.END_CALL"
+        const val ACTION_AUTO_LEAVE_STAY = "io.daakia.AUTO_LEAVE_STAY"
+        const val ACTION_AUTO_LEAVE_LEAVE = "io.daakia.AUTO_LEAVE_LEAVE"
+
+        private const val ALERT_CHANNEL_ID = "daakia_meeting_alert_channel"
+        private const val ALERT_NOTIFICATION_ID = 7332
 
         const val EXTRA_TITLE = "title"
         const val EXTRA_TEXT = "text"
@@ -66,6 +71,71 @@ class DaakiaMeetingService : Service() {
             context.startService(intent)
         }
 
+        /**
+         * "Are you still in the meeting?" while the app is in the background:
+         * a soft sound, a countdown to [deadlineMs] and Stay / Leave actions
+         * that are answered by the meeting running in Dart.
+         */
+        fun showAutoLeaveAlert(context: Context, title: String, body: String, deadlineMs: Long) {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "Meeting alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Asks whether you are still in a meeting"
+                }
+                manager.createNotificationChannel(channel)
+            }
+
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val openPi = PendingIntent.getActivity(
+                context, 10, launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            fun actionPi(action: String, requestCode: Int) = PendingIntent.getService(
+                context,
+                requestCode,
+                Intent(context, DaakiaMeetingService::class.java).apply { this.action = action },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val iconId = context.resources.getIdentifier("ic_notification", "drawable", context.packageName)
+                .takeIf { it != 0 } ?: android.R.drawable.ic_dialog_alert
+
+            val builder = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setSmallIcon(iconId)
+                .setContentIntent(openPi)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setWhen(deadlineMs)
+                .setShowWhen(true)
+                .addAction(0, "Stay", actionPi(ACTION_AUTO_LEAVE_STAY, 11))
+                .addAction(0, "Leave", actionPi(ACTION_AUTO_LEAVE_LEAVE, 12))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                builder.setUsesChronometer(true).setChronometerCountDown(true)
+            }
+            val left = deadlineMs - System.currentTimeMillis()
+            if (left > 0) builder.setTimeoutAfter(left)
+            try {
+                manager.notify(ALERT_NOTIFICATION_ID, builder.build())
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Auto-leave alert not shown: $e")
+            }
+        }
+
+        fun cancelAutoLeaveAlert(context: Context) {
+            context.getSystemService(NotificationManager::class.java)?.cancel(ALERT_NOTIFICATION_ID)
+        }
+
         fun stop(context: Context) {
             if (startPending) {
                 // A meeting that closes right after joining (instant kick, fast
@@ -95,6 +165,7 @@ class DaakiaMeetingService : Service() {
     }
 
     override fun onDestroy() {
+        cancelAutoLeaveAlert(this)
         instance = null
         startPending = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -207,6 +278,26 @@ class DaakiaMeetingService : Service() {
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                     DaakiaVcFlutterSdkPlugin.invokeOnFlutter("onEndCall", null)
                     stopSelf()
+                }, 300)
+            }
+            ACTION_AUTO_LEAVE_STAY -> {
+                cancelAutoLeaveAlert(this)
+                DaakiaVcFlutterSdkPlugin.invokeOnFlutter("onAutoLeaveAction", "stay")
+            }
+            ACTION_AUTO_LEAVE_LEAVE -> {
+                cancelAutoLeaveAlert(this)
+                if (!DaakiaVcFlutterSdkPlugin.hasServiceOwner) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                // As End Call: back to the foreground first, so leaving doesn't
+                // leave a frozen picture-in-picture window behind.
+                val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                }
+                if (launchIntent != null) startActivity(launchIntent)
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    DaakiaVcFlutterSdkPlugin.invokeOnFlutter("onAutoLeaveAction", "leave")
                 }, 300)
             }
             ACTION_STOP -> stopSelf()

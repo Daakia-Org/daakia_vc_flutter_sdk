@@ -60,6 +60,8 @@ import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 import '../model/annotation_stroke.dart';
 import '../model/emoji_message.dart';
 import '../model/remote_activity_data.dart';
+import '../model/rejoin_meeting.dart';
+import '../presentation/dialog/auto_leave_sheets.dart';
 import '../presentation/dialog/duplicate_identity_dialog.dart';
 import '../presentation/dialog/inactive_meeting_dialog.dart';
 import '../presentation/dialog/inactivity_ended_dialog.dart';
@@ -70,6 +72,7 @@ import '../utils/consent_status_enum.dart';
 import '../utils/annotation_actions.dart';
 import '../utils/meeting_actions.dart';
 import '../utils/utils.dart';
+import 'auto_leave.dart';
 import 'inactive_meeting_watcher.dart';
 import 'meeting_manager.dart';
 import 'method_channels/daakia_pip.dart';
@@ -143,6 +146,17 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       DaakiaMeetingService.restartIfActive();
       // Timers may have been paused in the background; catch up at once.
       _inactivityWatcher?.check();
+      _autoLeaveInBackground = false;
+      if (!_isInPipMode) {
+        _cancelAutoLeaveAlert();
+      }
+      _autoLeave?.readAttributes();
+      _syncAutoLeavePrompt();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _autoLeaveInBackground = true;
+      // A prompt already up when the app goes away still needs an answer.
+      _notifyAutoLeaveInBackground();
     }
   }
 
@@ -163,10 +177,15 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         setState(() {
           _isInPipMode = true;
         });
+        // The prompt can't be answered in the small window.
+        _notifyAutoLeaveInBackground();
       }, onPipExited: () {
         setState(() {
           _isInPipMode = false;
         });
+        if (!_autoLeaveInBackground) {
+          _cancelAutoLeaveAlert();
+        }
       });
       pip?.setAutoPipMode(
           aspectRatio: (1, 1), seamlessResize: true, autoEnter: true)
@@ -224,7 +243,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         }
         _isMeetingEndTimeSynced = true;
       });
-      _initInactivityWatcher(viewModel);
+      _initAutoLeave(viewModel);
       _initializeWebViewController();
       viewModel?.getWhiteboardData();
       viewModel?.getAttendanceListForParticipant();
@@ -346,6 +365,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     // Down before anything below pops the meeting, or the pop would close
     // the prompt instead.
     _stopInactivityWatcher();
+    _autoLeaveEnding = true;
+    _closeAutoLeavePrompt();
     DatadogDisconnectLogger.logDisconnectEvent(
         meetingId: widget.meetingDetails.meetingUid,
         room: widget.room,
@@ -484,6 +505,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     meetingManager.cancelMeetingEndScheduler();
     _inactivityWatcher?.dispose();
     _inactivityWatcher = null;
+    _disposeAutoLeave(viewModel);
     widget.room.disconnect();
     handleAndroidNotification(enable: false);
     _sortParticipantsTimer?.cancel();
@@ -514,6 +536,9 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       // Successfully reconnected
       onReconnectSuccess();
       _updateInactivityWatcher();
+      // The server needs to hear from this device again after every reconnect.
+      unawaited(_autoLeave?.register());
+      _autoLeave?.readAttributes();
     })
     ..on<RoomDisconnectedEvent>((event) async {
       // Run cleanup and navigation for ALL disconnect reasons, including null.
@@ -521,6 +546,10 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       // unreachable — any unexpected disconnect (network drop, server kill
       // without a reason) would leave the page open and the service running.
       if (!_beginMeetingEnd(event.reason?.name)) return;
+      if (_autoLeave?.wasRemoved == true) {
+        _finishAutoLeaveRemoval(_livekitProviderKey.currentState?.viewModel);
+        return;
+      }
       if (_isInactivityEnd(event.reason)) {
         _finishInactivityEnd(_livekitProviderKey.currentState?.viewModel);
         return;
@@ -664,6 +693,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       _updateInactivityWatcher();
     })
     ..on<RoomRecordingStatusChanged>((event) {
+      _recordingActive = event.activeRecording;
       var viewModel = _livekitProviderKey.currentState?.viewModel;
       viewModel?.setRecording(event.activeRecording);
       viewModel?.isRecordingActionInProgress = false;
@@ -2224,6 +2254,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         // Down first: with the prompt on top, the pop below would close it
         // instead of the meeting.
         _stopInactivityWatcher();
+        _autoLeaveEnding = true;
+        _closeAutoLeavePrompt();
         clearMemory(viewModel);
         DatadogDisconnectLogger.logDisconnectEvent(
             meetingId: widget.meetingDetails.meetingUid,
@@ -2895,6 +2927,243 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     });
   }
 
+  //===============================[Leave empty calls]===============================
+
+  /// Leave empty calls, run by the server. Null only before the meeting
+  /// screen is up.
+  AutoLeaveController? _autoLeave;
+  BuildContext? _autoLeaveSheetContext;
+
+  /// Set once the meeting is closing, so the prompt doesn't come back over it.
+  bool _autoLeaveEnding = false;
+  bool _autoLeaveInBackground = false;
+
+  /// The deadline a background notification was last shown for.
+  int? _autoLeaveNotifiedFor;
+
+  /// Last known recording state, for the removed screen's recording note:
+  /// once the room is gone it can't be asked any more.
+  bool _recordingActive = false;
+
+  void _initAutoLeave(RtcViewmodel? viewModel) {
+    if (viewModel == null) return;
+    _recordingActive = widget.room.isRecording;
+    final controller = AutoLeaveController(
+      room: widget.room,
+      meetingUid: widget.meetingDetails.meetingUid,
+      authorization: () => widget.meetingDetails.authorizationToken,
+      // Nobody signed in to the host app. A host verified for this meeting
+      // alone still has a token, but no account to keep the choice on.
+      isGuest: widget.sdkConfiguration?.vcConfig?.hostToken?.isNotEmpty != true,
+      // An environment the server change hasn't reached: keep the older
+      // client-side prompt there.
+      onUnavailable: () {
+        if (mounted && _inactivityWatcher == null) {
+          _initInactivityWatcher(viewModel);
+        }
+      },
+    );
+    _autoLeave = controller;
+    viewModel.autoLeave = controller;
+    controller.prompt.addListener(_syncAutoLeavePrompt);
+    DaakiaMeetingService.onAutoLeaveAction = (action) {
+      if (action == 'stay') {
+        _autoLeave?.stay();
+      } else if (action == 'leave') {
+        _leaveFromAutoLeavePrompt(viewModel);
+      }
+    };
+    controller.start();
+  }
+
+  void _disposeAutoLeave(RtcViewmodel? viewModel) {
+    final controller = _autoLeave;
+    if (controller == null) return;
+    _autoLeave = null;
+    if (viewModel?.autoLeave == controller) viewModel?.autoLeave = null;
+    DaakiaMeetingService.onAutoLeaveAction = null;
+    _cancelAutoLeaveAlert();
+    controller.prompt.removeListener(_syncAutoLeavePrompt);
+    controller.dispose();
+  }
+
+  /// Shows or hides the prompt to match what the server set.
+  void _syncAutoLeavePrompt() {
+    final controller = _autoLeave;
+    if (controller == null || !mounted) return;
+    final current = controller.prompt.value;
+    if (current == null || _autoLeaveEnding) {
+      _cancelAutoLeaveAlert();
+      _closeAutoLeavePrompt();
+      return;
+    }
+    _notifyAutoLeaveInBackground();
+    if (_autoLeaveSheetContext != null) return;
+    // Never stacked on the meeting-end card; shown once that closes.
+    if (_isEndingDialogOpen) return;
+    final viewModel = _livekitProviderKey.currentState?.viewModel;
+    if (viewModel == null) return;
+
+    BuildContext? openedWith;
+    showAutoLeavePrompt(
+      context,
+      prompt: controller.prompt,
+      onStay: () => _autoLeave?.stay(),
+      onLeave: () => _leaveFromAutoLeavePrompt(viewModel),
+      onCountdownZero: () => _autoLeave?.countdownEnded(),
+      onOpened: (sheetContext) =>
+          _autoLeaveSheetContext = openedWith = sheetContext,
+    ).then((_) {
+      if (_autoLeaveSheetContext != openedWith) return;
+      _autoLeaveSheetContext = null;
+      // Something else took it down while the server is still asking.
+      if (mounted && _autoLeave?.prompt.value != null && !_autoLeaveEnding) {
+        WidgetsBinding.instance
+            .addPostFrameCallback((_) => _syncAutoLeavePrompt());
+      }
+    });
+  }
+
+  /// The app is in the background, or shrunk to picture-in-picture, while the
+  /// server asks: a notification with Stay and Leave, counting down to the
+  /// server's deadline.
+  void _notifyAutoLeaveInBackground() {
+    final current = _autoLeave?.prompt.value;
+    if (!_autoLeaveAway || current == null) return;
+    if (_autoLeaveNotifiedFor == current.serverDeadlineMs) return;
+    _autoLeaveNotifiedFor = current.serverDeadlineMs;
+    _postAutoLeaveAlert(current);
+    _autoLeaveAlertTicker?.cancel();
+    // Android updates the posted notification silently, so its text keeps
+    // the true time left. iOS would sound again on every update.
+    if (!lkPlatformIs(PlatformType.android)) return;
+    _autoLeaveAlertTicker =
+        Timer.periodic(const Duration(seconds: 1), (timer) {
+      final shown = _autoLeave?.prompt.value;
+      if (!_autoLeaveAway ||
+          shown == null ||
+          shown.serverDeadlineMs != _autoLeaveNotifiedFor ||
+          shown.timeLeft == Duration.zero) {
+        timer.cancel();
+        return;
+      }
+      _postAutoLeaveAlert(shown);
+    });
+  }
+
+  bool get _autoLeaveAway => _autoLeaveInBackground || _isInPipMode;
+
+  /// The deadline's alert keeps ticking while the app is away.
+  Timer? _autoLeaveAlertTicker;
+
+  void _postAutoLeaveAlert(AutoLeavePrompt prompt) {
+    unawaited(DaakiaMeetingService.showAutoLeaveAlert(
+      title: 'Are you still in the meeting?',
+      body: "You'll be removed in ${formatAutoLeaveTime(prompt.timeLeft)} "
+          'unless you stay.',
+      deadline: prompt.deadline,
+    ));
+  }
+
+  void _cancelAutoLeaveAlert() {
+    _autoLeaveAlertTicker?.cancel();
+    _autoLeaveAlertTicker = null;
+    _autoLeaveNotifiedFor = null;
+    unawaited(DaakiaMeetingService.cancelAutoLeaveAlert());
+  }
+
+  void _closeAutoLeavePrompt() {
+    final sheetContext = _autoLeaveSheetContext;
+    _autoLeaveSheetContext = null;
+    if (sheetContext == null || !sheetContext.mounted) return;
+    final route = ModalRoute.of(sheetContext);
+    if (route == null || !route.isActive) return;
+    if (route.isCurrent) {
+      Navigator.of(sheetContext).pop();
+    } else {
+      Navigator.of(sheetContext).removeRoute(route);
+    }
+  }
+
+  /// Leave now: tell the server, then leave exactly as the Leave button does.
+  void _leaveFromAutoLeavePrompt(RtcViewmodel viewModel) {
+    _autoLeaveEnding = true;
+    _closeAutoLeavePrompt();
+    _cancelAutoLeaveAlert();
+    final controller = _autoLeave;
+    final leaving = controller?.leave() ?? Future<void>.value();
+    unawaited(leaving.whenComplete(() {
+      if (!mounted) return;
+      viewModel.isMeetingEnded = true;
+      viewModel.sendEvent(EndMeeting(reason: "clientInitiated"));
+    }));
+  }
+
+  /// The server removed this session for being alone: "You were removed",
+  /// then rejoin or go home.
+  Future<void> _finishAutoLeaveRemoval(RtcViewmodel? viewModel) async {
+    _autoLeaveEnding = true;
+    _closeAutoLeavePrompt();
+    _cancelAutoLeaveAlert();
+    final controller = _autoLeave;
+    final recording = _recordingActive;
+    // Our own disconnect below must not show "You have left the meeting."
+    _disconnectHandled = true;
+    _stopInactivityWatcher();
+    viewModel?.isMeetingEnded = true;
+    clearMemory(viewModel);
+    DatadogDisconnectLogger.logDisconnectEvent(
+        meetingId: widget.meetingDetails.meetingUid,
+        room: widget.room,
+        reason: "AUTO_LEAVE_ALONE");
+    unawaited(widget.room.disconnect());
+    if (!mounted) return;
+    final token = widget.meetingDetails.authorizationToken;
+    final choice = await showAutoLeaveRemovedScreen(
+      context,
+      recordingWasRunning: recording,
+      // Outside the meeting now: the person's own settings, saved on the
+      // account (or the device, for a guest).
+      loadSettings: () async {
+        final answer = await AutoLeaveApi.getSetting(
+            authorization: token.isEmpty ? null : token);
+        if (!answer.ok) return controller?.settings.value;
+        var settings = AutoLeaveSettings.fromJson(answer.data, enabled: true);
+        if (settings.userEnabled == null) {
+          settings =
+              settings.copyWith(userEnabled: await AutoLeaveDevicePref.read());
+        }
+        return settings;
+      },
+      saveSetting: (enabled) async {
+        if (controller?.isGuest ?? token.isEmpty) {
+          await AutoLeaveDevicePref.write(enabled);
+          if (token.isEmpty) return null;
+        }
+        final answer = await AutoLeaveApi.putSetting(
+          enabled: enabled,
+          source: AutoLeaveApi.sourceExitScreen,
+          authorization: token,
+        );
+        if (answer.ok) return null;
+        // Kept on the device above; there is no account to save it on.
+        if (answer.code == 'no_account' && controller?.isGuest == true) {
+          return null;
+        }
+        if (answer.isNetworkError) {
+          return 'Could not save. Check your connection.';
+        }
+        return answer.message ?? 'Could not save the setting.';
+      },
+    );
+    if (!mounted) return;
+    _isProgrammaticPop = true;
+    final navigator = Navigator.of(context);
+    if (!navigator.canPop()) return;
+    navigator.pop(
+        choice == AutoLeaveRemovedChoice.rejoin ? const RejoinMeeting() : null);
+  }
+
   //===============================[End of meeting warning]===============================
 
   /// Its own player, so a recording chime starting or stopping can't cut the
@@ -3110,6 +3379,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       unawaited(_stopMeetingEndWarningSound());
       // The inactivity prompt held back for this card can show now.
       _inactivityWatcher?.check();
+      _syncAutoLeavePrompt();
     });
   }
 
@@ -3129,6 +3399,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       // The card and the chime are one unit, as with the prompt.
       unawaited(_stopMeetingEndWarningSound());
       _inactivityWatcher?.check();
+      _syncAutoLeavePrompt();
     });
   }
 
