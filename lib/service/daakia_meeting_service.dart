@@ -33,6 +33,9 @@ class DaakiaMeetingService {
   // RoomPage uses these to disable/re-enable the mic button and restart the track.
   static VoidCallback? onAudioInterruptionBegan;
   static VoidCallback? onAudioInterruptionEnded;
+  // iOS: the meeting took the audio back after another app (YouTube, Music…)
+  // had it.
+  static VoidCallback? onAudioSessionResumed;
 
   // Diagnostics only: iOS reports every audio route change with the live
   // AVAudioSession state (category, mode, current outputs/inputs).
@@ -73,6 +76,9 @@ class DaakiaMeetingService {
         break;
       case 'audioInterruptionEnded':
         onAudioInterruptionEnded?.call();
+        break;
+      case 'audioSessionResumed':
+        onAudioSessionResumed?.call();
         break;
       case 'audioRouteChanged':
         final args = call.arguments;
@@ -246,6 +252,7 @@ class DaakiaMeetingService {
     onEndCall = null;
     onAudioInterruptionBegan = null;
     onAudioInterruptionEnded = null;
+    onAudioSessionResumed = null;
     try {
       await _channel.invokeMethod('stopMeetingService');
     } catch (e) {
