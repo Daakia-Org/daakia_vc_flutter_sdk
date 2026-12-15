@@ -1,11 +1,27 @@
 import Flutter
 import UIKit
 import AVFoundation
+import CallKit
 import UserNotifications
 
 public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
     private var channel: FlutterMethodChannel?
     private var isInterrupted = false
+
+    // Another app (YouTube, Music, …) took the audio session. Unlike a phone
+    // call this must not be fought over: taking the session back while that
+    // app still plays pauses it again, over and over. Meeting audio resumes
+    // once the other app stops playing or the user returns to the meeting.
+    private var isMediaInterrupted = false
+    private var mediaResumeTimer: Timer?
+    private var quietChecks = 0
+    // How many one-second checks in a row the other app must be silent before
+    // the meeting takes its audio back, so a video loading or buffering for a
+    // moment isn't paused.
+    private static let quietChecksToResume = 3
+
+    // Tells a phone or FaceTime call apart from another app playing audio.
+    private let callObserver = CXCallObserver()
 
     // `.allowBluetooth` (Bluetooth HFP). Xcode 26+ deprecates the name in favour
     // of `.allowBluetoothHFP`, which older SDKs don't have; the raw value is the
@@ -138,6 +154,7 @@ public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
     }
 
     private func registerInterruptionObserver() {
+        callObserver.setDelegate(self, queue: DispatchQueue.main)
         let session = AVAudioSession.sharedInstance()
         NotificationCenter.default.addObserver(
             self,
@@ -169,7 +186,13 @@ public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
         NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: session)
         NotificationCenter.default.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: session)
+        callObserver.setDelegate(nil, queue: nil)
         isInterrupted = false
+        endMediaInterruption()
+    }
+
+    private var hasActiveCall: Bool {
+        callObserver.calls.contains { !$0.hasEnded }
     }
 
     // Called by iOS when a phone call (or other audio interruption) begins or ends.
@@ -184,14 +207,31 @@ public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
         }
 
         if type == .began {
-            isInterrupted = true
-            channel?.invokeMethod("audioInterruptionBegan", arguments: nil)
+            if hasActiveCall {
+                isInterrupted = true
+                channel?.invokeMethod("audioInterruptionBegan", arguments: nil)
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.beginMediaInterruption() }
+            }
             return
         }
 
         // .ended path — not reliable on iOS 16+ for phone calls; handleAppDidBecomeActive
         // and handleRouteChange are the primary recovery paths.
         guard type == .ended else { return }
+
+        if !isInterrupted {
+            // The other app stopped and handed the audio back.
+            var shouldResume = false
+            if let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt {
+                shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+                    .contains(.shouldResume)
+            }
+            if shouldResume {
+                DispatchQueue.main.async { [weak self] in self?.resumeAfterMedia() }
+            }
+            return
+        }
 
         var shouldResume = true
         if let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt {
@@ -205,6 +245,11 @@ public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
 
     // Fires when the user returns from a backgrounded phone call.
     @objc private func handleAppDidBecomeActive() {
+        // Back in the meeting: take the audio back unless the other app is
+        // still playing (e.g. a video in picture in picture).
+        if isMediaInterrupted && !AVAudioSession.sharedInstance().isOtherAudioPlaying {
+            resumeAfterMedia()
+        }
         guard isInterrupted else { return }
         recoverAudioSession()
     }
@@ -261,6 +306,57 @@ public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
         }
     }
 
+    // MARK: Another app playing audio
+
+    private func beginMediaInterruption() {
+        guard !isInterrupted, !isMediaInterrupted else { return }
+        isMediaInterrupted = true
+        quietChecks = 0
+        mediaResumeTimer?.invalidate()
+        mediaResumeTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.checkOtherAudio()
+        }
+    }
+
+    private func checkOtherAudio() {
+        guard isMediaInterrupted else { return }
+        if AVAudioSession.sharedInstance().isOtherAudioPlaying {
+            quietChecks = 0
+            return
+        }
+        quietChecks += 1
+        if quietChecks >= DaakiaVcFlutterSdkPlugin.quietChecksToResume {
+            resumeAfterMedia()
+        }
+    }
+
+    private func resumeAfterMedia() {
+        guard isMediaInterrupted, !isInterrupted else { return }
+        // A call iOS reported late (e.g. still ringing): never take the audio
+        // from it; hand over to the phone-call handling instead.
+        if hasActiveCall {
+            endMediaInterruption()
+            isInterrupted = true
+            channel?.invokeMethod("audioInterruptionBegan", arguments: nil)
+            return
+        }
+        guard activateAudioSession(force: true) else {
+            // Still held by someone else; keep waiting.
+            quietChecks = 0
+            return
+        }
+        endMediaInterruption()
+        // Restores the speaker / earpiece choice, as after a phone call.
+        channel?.invokeMethod("audioSessionResumed", arguments: nil)
+    }
+
+    private func endMediaInterruption() {
+        isMediaInterrupted = false
+        quietChecks = 0
+        mediaResumeTimer?.invalidate()
+        mediaResumeTimer = nil
+    }
+
     private func recoverAudioSession() {
         guard isInterrupted else { return }
         // Do NOT clear isInterrupted yet — only clear it if activation succeeds.
@@ -275,5 +371,16 @@ public class DaakiaVcFlutterSdkPlugin: NSObject, FlutterPlugin {
             // If activation failed the call is still active; isInterrupted stays true
             // and the next route change / didBecomeActive will retry.
         }
+    }
+}
+
+extension DaakiaVcFlutterSdkPlugin: CXCallObserverDelegate {
+    // A call that iOS reported only after the interruption began: handle it as
+    // a phone call from here on (mic muted, banner shown).
+    public func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        guard isMediaInterrupted, !call.hasEnded else { return }
+        endMediaInterruption()
+        isInterrupted = true
+        channel?.invokeMethod("audioInterruptionBegan", arguments: nil)
     }
 }

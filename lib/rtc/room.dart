@@ -1322,6 +1322,10 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     if (lkPlatformIs(PlatformType.iOS)) {
       DaakiaMeetingService.onAudioInterruptionBegan = () => _handleAudioInterruptionBegan();
       DaakiaMeetingService.onAudioInterruptionEnded = _handleAudioInterruptionEnded;
+      // Taking the audio back re-activates the session as playAndRecord /
+      // videoChat, which drops an earpiece choice or a forced speaker.
+      DaakiaMeetingService.onAudioSessionResumed =
+          () => unawaited(DaakiaAudioRouting.reapply());
     }
   }
 
